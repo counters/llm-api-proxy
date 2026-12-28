@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use http::header::{HeaderValue, HOST};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
@@ -55,20 +56,6 @@ pub async fn send(
         .authority()
         .ok_or_else(|| UpstreamError::Url("missing authority".to_string()))?;
 
-    // Rebuild the request URI against the provider base: same scheme/host,
-    // the path the router assigned.
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let uri = Uri::builder()
-        .scheme(base.scheme().cloned().unwrap_or(http::uri::Scheme::HTTP))
-        .authority(authority.clone())
-        .path_and_query(path_and_query)
-        .build()
-        .map_err(|err| UpstreamError::Url(err.to_string()))?;
-
     let host = authority.host();
     let port = authority.port_u16().unwrap_or(80);
     let stream = TcpStream::connect((host, port))
@@ -86,8 +73,31 @@ pub async fn send(
     // detached task or until the peer closes.
     smol::spawn(connection).detach();
 
+    // The provider url is an OpenAI-compatible base (e.g. `http://host/v1`):
+    // its path is used verbatim as the prefix of the API routes, with no
+    // defaults invented and nothing corrected. The low-level client forwards
+    // the request URI verbatim, so the joined path must stay origin-form
+    // (path only): an absolute URI would end up in the request line, and
+    // strict upstream routers reject it. The client never adds Host on its
+    // own, so set it explicitly.
+    let base_path = base.path().trim_end_matches('/');
+    let route = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let uri = Uri::builder()
+        .path_and_query(format!("{base_path}{route}"))
+        .build()
+        .map_err(|err| UpstreamError::Url(err.to_string()))?;
+
     let mut req = req;
     *req.uri_mut() = uri;
+    req.headers_mut().insert(
+        HOST,
+        HeaderValue::from_str(authority.as_str())
+            .map_err(|_| UpstreamError::Url("invalid authority".to_string()))?,
+    );
 
     let res = sender
         .send_request(req)
@@ -133,5 +143,96 @@ impl hyper::body::Body for Guarded {
 
     fn size_hint(&self) -> hyper::body::SizeHint {
         self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::io::{Read, Write};
+
+    /// Spins up a one-shot raw server on a random port, sends `route` to a
+    /// provider whose url is `http://{addr}{url_suffix}`, and returns
+    /// `(addr, raw request head)` so tests can assert on the wire format.
+    fn capture_request(url_suffix: &str, route: &'static str) -> (String, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // One-shot raw server: captures the request and replies with `{}`.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "connection closed before the request head");
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .unwrap();
+            request
+        });
+
+        smol::block_on(async {
+            let provider = Provider {
+                name: None,
+                url: format!("http://{addr}{url_suffix}"),
+                model: "test-model".to_string(),
+                temperature: None,
+            };
+            let req = hyper::Request::post(route)
+                .body(Full::new(Bytes::from_static(br#"{"model":"m"}"#)))
+                .unwrap();
+
+            let res = send(&provider, req).await.unwrap();
+            assert_eq!(res.status(), hyper::StatusCode::OK);
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"{}");
+        });
+
+        (addr.to_string(), server.join().unwrap())
+    }
+
+    /// Wire-level regression test: the provider base path prefixes the route,
+    /// the request line stays origin-form, and an explicit Host is present.
+    #[test]
+    fn send_should_prefix_base_path() {
+        let (addr, request) = capture_request("/v1", "/chat/completions");
+        assert!(
+            request.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "request line must be origin-form, got: {request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("host: {addr}")),
+            "missing Host header in: {request}"
+        );
+    }
+
+    /// No path in the url means no invented prefix: the route goes out as-is.
+    #[test]
+    fn send_should_not_invent_missing_base_path() {
+        let (_addr, request) = capture_request("", "/chat/completions");
+        assert!(
+            request.starts_with("POST /chat/completions HTTP/1.1"),
+            "must not invent a /v1 prefix, got: {request}"
+        );
+    }
+
+    /// A trailing slash on the base path is trimmed, not doubled into `//`.
+    #[test]
+    fn send_should_trim_trailing_slash_in_base_path() {
+        let (_addr, request) = capture_request("/v1/", "/chat/completions");
+        assert!(
+            request.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "trailing slash must not produce //, got: {request}"
+        );
     }
 }

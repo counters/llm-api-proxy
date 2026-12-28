@@ -16,7 +16,7 @@ OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) 
   "providers": [
     {
       "name": "local",
-      "url": "http://llm:8080",
+      "url": "http://llm:8080/v1",
       "model": "local-model",
       "temperature": 0.7
     }
@@ -28,7 +28,7 @@ OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) 
 |---|---|
 | `listen` | Listen address; overridable by `PORT` env and `--port` |
 | `providers[].name` | Provider name, reported as `owned_by` in `/v1/models` |
-| `providers[].url` | Base URL of the OpenAI-compatible upstream |
+| `providers[].url` | OpenAI-compatible base URL. Chat completions go to `{url path}/chat/completions`, using the path verbatim (no prefix is added). HTTP only |
 | `providers[].model` | Model id advertised via `/v1/models` |
 | `providers[].temperature` | Applied to **every** chat completion request, overriding the client value |
 
@@ -65,7 +65,7 @@ Generated from the active provider config (the upstream is not contacted):
 
 ### `POST /v1/chat/completions`
 
-Proxied to the active provider. The configured `temperature` always overrides the client-supplied one; unknown models are forwarded as-is. Responses stream through: `stream: true` (SSE) passes chunk by chunk, buffered responses are delivered as they arrive.
+Proxied to the active provider: the upstream request targets `{providers[].url path}/chat/completions` (the configured base path is used verbatim). The configured `temperature` always overrides the client-supplied one; unknown models are forwarded as-is. Responses stream through: `stream: true` (SSE) passes chunk by chunk, buffered responses are delivered as they arrive.
 
 Any other path or method returns `404` with `{"error": "not_found"}`.
 
@@ -74,3 +74,26 @@ Any other path or method returns `404` with `{"error": "not_found"}`.
 ```sh
 cargo test
 ```
+
+### Streaming smoke test
+
+A single command, no extra files needed: `curl -N` disables buffering, so SSE chunks are printed as they arrive from the upstream:
+
+```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "local-model", "messages": [{"role": "user", "content": "Hi!"}], "stream": true}'
+```
+
+To visually confirm chunks arrive incrementally (a timestamp per line), pipe through `while read` — pure bash:
+
+```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "local-model", "messages": [{"role": "user", "content": "Hi!"}], "stream": true}' \
+  | while IFS= read -r line; do
+      [ -n "$line" ] && printf '[%s] %s\n' "$(date +%S)" "$line"
+    done
+```
+
+The `data: {...}` lines should appear spread over time, not all at once.

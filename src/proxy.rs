@@ -59,9 +59,11 @@ pub fn models(provider: &Provider) -> Response<ResBody> {
 
 /// Proxies `POST /v1/chat/completions` to the active provider.
 ///
-/// The request body is parsed as JSON; the provider temperature (when set)
-/// always overrides the client-supplied one. Models unknown to `/v1/models`
-/// are forwarded as-is (the upstream decides).
+/// The provider `url` is an OpenAI-compatible base: the upstream request
+/// targets `{base path}/chat/completions`, using the configured path
+/// verbatim (no prefix is invented). The request body is parsed as JSON; the
+/// provider temperature (when set) always overrides the client-supplied one.
+/// Models unknown to `/v1/models` are forwarded as-is (the upstream decides).
 pub async fn chat<B>(req: Request<B>, provider: &Provider) -> Response<ResBody>
 where
     B: hyper::body::Body<Data = Bytes>,
@@ -107,9 +109,11 @@ where
         }
     };
 
+    // Route relative to the provider's OpenAI-compatible base url; the base
+    // path prefix is added by `upstream::send`.
     let mut upstream_req = match Request::builder()
         .method(Method::POST)
-        .uri("/v1/chat/completions")
+        .uri("/chat/completions")
         .body(Full::new(Bytes::from(body)))
     {
         Ok(req) => req,

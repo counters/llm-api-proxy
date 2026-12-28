@@ -21,7 +21,9 @@ pub struct Provider {
     /// Human-readable provider name; used as `owned_by` in `/v1/models`.
     #[serde(default)]
     pub name: Option<String>,
-    /// Base URL of the upstream API, e.g. `http://127.0.0.1:8080`.
+    /// OpenAI-compatible base URL, e.g. `http://127.0.0.1:8080/v1`. Chat
+    /// completions are sent to `{path}/chat/completions` of this URL, using
+    /// the path verbatim; HTTP only (no TLS).
     pub url: String,
     /// Model id advertised through `/v1/models`.
     pub model: String,
@@ -110,7 +112,7 @@ mod tests {
         let config: Config = serde_json::from_str(raw).unwrap();
 
         // Missing `listen` falls back to the config default.
-        assert_eq!(config.listen, "0.0.0.0:8080");
+        assert_eq!(config.listen, "127.0.0.1:8080");
         let provider = config.active_provider().unwrap();
         assert_eq!(provider.name, None);
         assert_eq!(provider.temperature, None);
@@ -120,7 +122,7 @@ mod tests {
     fn missing_file_should_fall_back_to_defaults() {
         let config = Config::load(Path::new("/nonexistent/config.json"));
 
-        assert_eq!(config.listen, "0.0.0.0:8080");
+        assert_eq!(config.listen, "127.0.0.1:8080");
         assert!(config.active_provider().is_none());
     }
 
