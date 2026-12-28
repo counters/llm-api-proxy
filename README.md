@@ -12,11 +12,11 @@ OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) 
 
 ```json
 {
-  "listen": "0.0.0.0:8080",
+  "listen": "127.0.0.1:8080",
   "providers": [
     {
       "name": "local",
-      "url": "http://192.168.2.213:8080",
+      "url": "http://llm:8080",
       "model": "local-model",
       "temperature": 0.7
     }
