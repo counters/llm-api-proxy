@@ -31,7 +31,7 @@ pub fn not_found() -> Response<ResBody> {
     json(StatusCode::NOT_FOUND, br#"{"error":"not_found"}"#)
 }
 
-/// `503` when a requested model's `source` names no configured provider.
+/// `503` when a requested model's `provider` names no configured provider.
 fn service_unavailable() -> Response<ResBody> {
     json(
         StatusCode::SERVICE_UNAVAILABLE,

@@ -19,12 +19,12 @@ where
         (Method::GET, "/health") | (Method::GET, "/healthz") => {
             health::handle(req).await.map(proxy::boxed)
         }
-        (Method::GET, "/v1/models") => proxy::models(config, req.uri().query()),
+        (Method::GET, "/v1/models") => proxy::models(config, req.uri().query()).await,
         // Everything after the prefix is the model id, so ids containing
         // slashes work too.
         (Method::GET, path) if path.starts_with("/v1/models/") && path.len() > "/v1/models/".len() => {
             let model_id = &path["/v1/models/".len()..];
-            proxy::model(config, model_id)
+            proxy::model(config, model_id).await
         }
         (Method::POST, "/v1/chat/completions") => proxy::chat(req, config).await,
         _ => proxy::not_found(),

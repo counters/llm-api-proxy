@@ -1,19 +1,26 @@
-//! `GET /v1/models` and `GET /v1/models/{id}`: static listings built from
-//! the config; the upstream is never contacted.
+//! `GET /v1/models` and `GET /v1/models/{id}`: config-driven listings
+//! enriched with each model's provider card.
 
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hyper::{Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, Response, StatusCode};
 
-use crate::config::{Config, Model};
+use crate::config::{Config, Model, Provider};
 use crate::proxy::ResBody;
+use crate::upstream;
 
 /// Process start time, used as the default `created` in `/v1/models`.
 static START: OnceLock<SystemTime> = OnceLock::new();
 
 /// Default and maximum page size for `/v1/models`, per the OpenAI spec.
 const MODELS_PAGE_SIZE: u32 = 10000;
+
+/// Budget for one provider enrichment request: a hung provider must not
+/// stall the models endpoints.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The process start time as unix seconds: the default `created` timestamp
 /// for models whose config does not set one.
@@ -67,31 +74,138 @@ impl ModelsQuery {
     }
 }
 
-/// Builds one advertised model object, applying the `owned_by` fallback to
-/// the model's source provider name and the process start time for `created`.
-fn model_json(model: &Model, created: u64) -> serde_json::Value {
-    serde_json::json!({
+/// Builds one advertised model object from the config, enriched with the
+/// provider card when one was fetched. Precedence:
+///
+/// - `id`: always the configured id; a pinned fetch may return a card under
+///   the provider-side id, which is replaced here.
+/// - `created`: config, then card, then the proxy start time.
+/// - `owned_by`: config, then card, then the provider name.
+/// - `shutdown_date`: config only.
+/// - everything else on the card (`status`, `limit`, `meta`, …): as-is.
+///
+/// Without a card the model is advertised with `status.value =
+/// "not_loaded"` (the OpenAI spec has no model status field; the convention
+/// follows the provider's own `status.value`).
+fn model_json(
+    model: &Model,
+    provider_name: &str,
+    card: Option<&serde_json::Value>,
+    created: u64,
+) -> serde_json::Value {
+    let mut out = serde_json::json!({
         "id": model.id,
         "object": "model",
-        "created": model.created.unwrap_or(created),
-        "owned_by": model.owned_by.as_deref().unwrap_or(&model.source),
         "shutdown_date": model.shutdown_date,
-    })
+    });
+
+    let card_created = card
+        .and_then(|card| card.get("created"))
+        .and_then(|created| created.as_u64());
+    out["created"] = serde_json::json!(model.created.or(card_created).unwrap_or(created));
+
+    let card_owned_by = card
+        .and_then(|card| card.get("owned_by"))
+        .and_then(|owned_by| owned_by.as_str());
+    out["owned_by"] = serde_json::json!(
+        model.owned_by.as_deref().or(card_owned_by).unwrap_or(provider_name)
+    );
+
+    match card {
+        Some(card) => {
+            if let Some(fields) = card.as_object() {
+                for (key, value) in fields {
+                    // Resolved above or owned by the config.
+                    if matches!(
+                        key.as_str(),
+                        "id" | "object" | "created" | "owned_by" | "shutdown_date"
+                    ) {
+                        continue;
+                    }
+                    out[key] = value.clone();
+                }
+            }
+        }
+        None => {
+            out["status"] = serde_json::json!({ "value": "not_loaded" });
+        }
+    }
+
+    out
 }
 
-/// Builds the `GET /v1/models` listing from the configured models, following
-/// the OpenAI schema (`object`, `data`, `has_more`, `first_id`, `last_id`)
-/// with `after`/`limit`/`order` query support. The upstream is not contacted:
-/// the listing is fully static.
-pub fn models(config: &Config, query: Option<&str>) -> Response<ResBody> {
+/// Resolves the provider serving `model` and fetches its card. `None` when
+/// the provider is unknown or the fetch fails.
+async fn provider_card(config: &Config, model: &Model) -> Option<serde_json::Value> {
+    fetch_card(config.provider(&model.provider)?).await
+}
+
+/// Fetches the provider card within [`FETCH_TIMEOUT`]: the pinned
+/// provider-side model when configured, otherwise the first loaded entry of
+/// the provider listing.
+async fn fetch_card(provider: &Provider) -> Option<serde_json::Value> {
+    smol::future::or(
+        fetch_card_inner(provider),
+        async {
+            smol::Timer::after(FETCH_TIMEOUT).await;
+            None
+        },
+    )
+    .await
+}
+
+/// The unpinned fetch: a direct card request for the pinned id, or a listing
+/// scan for the first entry whose `status.value` is `"loaded"`.
+async fn fetch_card_inner(provider: &Provider) -> Option<serde_json::Value> {
+    if let Some(pinned) = provider.pinned_model_id() {
+        let uri = format!("/models/{pinned}");
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri.as_str())
+            .body(Full::new(Bytes::new()))
+            .ok()?;
+        return get_json(provider, req).await;
+    }
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/models")
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let listing = get_json(provider, req).await?;
+    let data = listing.get("data")?.as_array()?;
+    data.iter()
+        .find(|entry| entry["status"]["value"] == serde_json::json!("loaded"))
+        .cloned()
+}
+
+/// Sends `req` to the provider and parses a `200` JSON body; `None` on any
+/// failure (connection, status, body read, parsing).
+async fn get_json(
+    provider: &Provider,
+    req: Request<Full<Bytes>>,
+) -> Option<serde_json::Value> {
+    let res = upstream::send(provider, req).await.ok()?;
+    if res.status() != StatusCode::OK {
+        return None;
+    }
+    let collected = res.into_body().collect().await.ok()?;
+    serde_json::from_slice(&collected.to_bytes()).ok()
+}
+
+/// Builds the `GET /v1/models` listing from the configured models, enriched
+/// with each model's provider card, following the OpenAI schema (`object`,
+/// `data`, `has_more`, `first_id`, `last_id`) with `after`/`limit`/`order`
+/// query support.
+pub async fn models(config: &Config, query: Option<&str>) -> Response<ResBody> {
     let created = start_created();
     let query = ModelsQuery::parse(query);
 
-    let mut models: Vec<serde_json::Value> = config
-        .models
-        .iter()
-        .map(|model| model_json(model, created))
-        .collect();
+    let mut models: Vec<serde_json::Value> = Vec::with_capacity(config.models.len());
+    for model in &config.models {
+        let card = provider_card(config, model).await;
+        models.push(model_json(model, &model.provider, card.as_ref(), created));
+    }
 
     // `order`: sort by `created`; the sort is stable, so equal timestamps
     // keep their config order. Default is `desc` (newest first).
@@ -137,12 +251,13 @@ pub fn models(config: &Config, query: Option<&str>) -> Response<ResBody> {
     }
 }
 
-/// Builds the `GET /v1/models/{model_id}` response: the model object when the
-/// id matches a configured model, `404` otherwise.
-pub fn model(config: &Config, model_id: &str) -> Response<ResBody> {
+/// Builds the `GET /v1/models/{model_id}` response: the enriched model
+/// object when the id matches a configured model, `404` otherwise.
+pub async fn model(config: &Config, model_id: &str) -> Response<ResBody> {
     match config.model(model_id) {
         Some(model) => {
-            let body = model_json(model, start_created());
+            let card = provider_card(config, model).await;
+            let body = model_json(model, &model.provider, card.as_ref(), start_created());
             match serde_json::to_vec(&body) {
                 Ok(bytes) => super::json_owned(StatusCode::OK, bytes),
                 Err(err) => {
@@ -161,17 +276,19 @@ pub fn model(config: &Config, model_id: &str) -> Response<ResBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Provider;
-    use http_body_util::BodyExt;
+    use crate::config::ProviderModel;
     use std::collections::HashMap;
+    use std::io::{Read, Write};
 
-    /// Config with a single model served by the `local` provider.
+    /// Config with a single model served by the `local` provider (discard
+    /// port: the enrichment fetch fails fast, the model is advertised
+    /// not-loaded).
     fn config() -> Config {
         Config {
             listen: "127.0.0.1:8080".to_string(),
             models: vec![Model {
                 id: "test-model".to_string(),
-                source: "local".to_string(),
+                provider: "local".to_string(),
                 temperature: Some(0.5),
                 owned_by: None,
                 created: None,
@@ -181,6 +298,7 @@ mod tests {
                 "local".to_string(),
                 Provider {
                     url: "http://127.0.0.1:9".to_string(), // discard port: nothing listens
+                    models: Vec::new(),
                 },
             )]),
         }
@@ -191,15 +309,21 @@ mod tests {
         serde_json::from_slice(&collected.to_bytes()).unwrap()
     }
 
+    /// Reads a response body inside a running async context.
+    async fn body_json_async(res: Response<ResBody>) -> serde_json::Value {
+        let collected = res.into_body().collect().await.unwrap();
+        serde_json::from_slice(&collected.to_bytes()).unwrap()
+    }
+
     /// Config with two models, exercising per-model metadata and the
-    /// `owned_by` fallback to `source`.
+    /// `owned_by` fallback to `provider`.
     fn models_config() -> Config {
         Config {
             listen: "127.0.0.1:8080".to_string(),
             models: vec![
                 Model {
                     id: "alpha".to_string(),
-                    source: "local".to_string(),
+                    provider: "local".to_string(),
                     temperature: None,
                     owned_by: Some("team-a".to_string()),
                     created: Some(100),
@@ -207,7 +331,7 @@ mod tests {
                 },
                 Model {
                     id: "beta".to_string(),
-                    source: "local".to_string(),
+                    provider: "local".to_string(),
                     temperature: None,
                     owned_by: None,
                     created: Some(200),
@@ -218,9 +342,89 @@ mod tests {
                 "local".to_string(),
                 Provider {
                     url: "http://127.0.0.1:9".to_string(),
+                    models: Vec::new(),
                 },
             )]),
         }
+    }
+
+    /// A raw HTTP/1.1 response: `status` with `payload` as the body.
+    fn raw_response(status: u16, payload: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-length: {len}\r\n\r\n{payload}",
+            status = status,
+            reason = hyper::StatusCode::from_u16(status)
+                .unwrap()
+                .canonical_reason()
+                .unwrap_or(""),
+            len = payload.len(),
+        )
+    }
+
+    /// Which models endpoint the provider capture calls.
+    enum Call {
+        List,
+        Model(&'static str),
+    }
+
+    /// Spins up a one-shot raw server answering `response` under a provider
+    /// at `/v1`, runs `call` against the resulting config (one model
+    /// `test-model` served by `local` with `provider_models`), and returns
+    /// `(request head, parsed response body)`.
+    fn capture_provider(
+        provider_models: Vec<ProviderModel>,
+        response: String,
+        call: Call,
+    ) -> (String, serde_json::Value) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+
+            // Read the request head; the enrichment GETs carry no body.
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "connection closed before the request head");
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let value = smol::block_on(async {
+            let config = Config {
+                listen: "127.0.0.1:8080".to_string(),
+                models: vec![Model {
+                    id: "test-model".to_string(),
+                    provider: "local".to_string(),
+                    temperature: None,
+                    owned_by: None,
+                    created: None,
+                    shutdown_date: None,
+                }],
+                providers: HashMap::from([(
+                    "local".to_string(),
+                    Provider {
+                        url: format!("http://{addr}/v1"),
+                        models: provider_models,
+                    },
+                )]),
+            };
+            let res = match call {
+                Call::List => models(&config, None).await,
+                Call::Model(id) => model(&config, id).await,
+            };
+            body_json_async(res).await
+        });
+
+        (server.join().unwrap(), value)
     }
 
     /// Contract for one model object: every field the OpenAI spec requires
@@ -269,14 +473,14 @@ mod tests {
 
     #[test]
     fn models_should_list_configured_model() {
-        let res = models(&config(), None);
+        let res = smol::block_on(models(&config(), None));
         assert_eq!(res.status(), StatusCode::OK);
 
         let value = body_json(res);
         assert_eq!(value["object"], "list");
         assert_eq!(value["data"][0]["id"], "test-model");
         assert_eq!(value["data"][0]["object"], "model");
-        // `owned_by` falls back to the model's source provider name.
+        // `owned_by` falls back to the model's provider name.
         assert_eq!(value["data"][0]["owned_by"], "local");
         assert!(value["data"][0]["created"].as_u64().is_some());
     }
@@ -285,7 +489,7 @@ mod tests {
     /// configured model the cursor fields pin its id.
     #[test]
     fn models_should_keep_every_required_field() {
-        let res = models(&config(), None);
+        let res = smol::block_on(models(&config(), None));
         assert_eq!(res.status(), StatusCode::OK);
 
         let value = body_json(res);
@@ -302,7 +506,7 @@ mod tests {
     /// through; default order is `desc` by created.
     #[test]
     fn models_should_list_configured_models_with_metadata() {
-        let res = models(&models_config(), None);
+        let res = smol::block_on(models(&models_config(), None));
         assert_eq!(res.status(), StatusCode::OK);
 
         let value = body_json(res);
@@ -327,14 +531,14 @@ mod tests {
     #[test]
     fn models_should_apply_query_parameters() {
         // order=asc flips the page.
-        let value = body_json(models(&models_config(), Some("order=asc")));
+        let value = body_json(smol::block_on(models(&models_config(), Some("order=asc"))));
         assert_list_fields(&value);
         let data = value["data"].as_array().unwrap();
         assert_eq!(data[0]["id"], "alpha");
         assert_eq!(data[1]["id"], "beta");
 
         // limit truncates the page and sets has_more.
-        let value = body_json(models(&models_config(), Some("limit=1")));
+        let value = body_json(smol::block_on(models(&models_config(), Some("limit=1"))));
         assert_list_fields(&value);
         let data = value["data"].as_array().unwrap();
         assert_eq!(data.len(), 1);
@@ -342,7 +546,7 @@ mod tests {
         assert_eq!(value["first_id"], value["last_id"]);
 
         // after: the cursor skips everything up to and including the id.
-        let value = body_json(models(&models_config(), Some("after=beta")));
+        let value = body_json(smol::block_on(models(&models_config(), Some("after=beta"))));
         assert_list_fields(&value);
         let data = value["data"].as_array().unwrap();
         assert_eq!(data.len(), 1);
@@ -360,7 +564,7 @@ mod tests {
             providers: HashMap::new(),
         };
 
-        let res = models(&config, None);
+        let res = smol::block_on(models(&config, None));
         assert_eq!(res.status(), StatusCode::OK);
 
         let value = body_json(res);
@@ -375,15 +579,134 @@ mod tests {
     /// field, and 404s for an unknown id.
     #[test]
     fn model_should_keep_every_required_field() {
-        let res = model(&config(), "test-model");
+        let res = smol::block_on(model(&config(), "test-model"));
         assert_eq!(res.status(), StatusCode::OK);
 
         let value = body_json(res);
         assert_model_fields(&value);
         assert_eq!(value["id"], "test-model");
-        // `owned_by` falls back to the model's source provider name.
+        // `owned_by` falls back to the model's provider name.
         assert_eq!(value["owned_by"], "local");
 
-        assert_eq!(model(&config(), "nope").status(), StatusCode::NOT_FOUND);
+        let res = smol::block_on(model(&config(), "nope"));
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The unpinned enrichment scans the provider listing, skips unloaded
+    /// entries, and merges the loaded card: our `id` stays, provider fields
+    /// pass through, `created`/`owned_by` come from the card when the config
+    /// sets neither.
+    #[test]
+    fn models_should_merge_loaded_provider_card() {
+        let listing = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "other-model", "object": "model", "status": { "value": "unloaded" } },
+                {
+                    "id": "provider-side",
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": "provider-team",
+                    "status": { "value": "loaded" },
+                    "limit": 4096,
+                    "context_length": 32768
+                }
+            ]
+        });
+        let (head, value) = capture_provider(
+            Vec::new(),
+            raw_response(200, &listing.to_string()),
+            Call::List,
+        );
+        assert!(
+            head.starts_with("GET /v1/models HTTP/1.1"),
+            "unpinned enrichment must list the provider models, got: {head}"
+        );
+
+        let data = value["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "test-model");
+        assert_eq!(data[0]["status"]["value"], "loaded");
+        assert_eq!(data[0]["created"], 1700000000);
+        assert_eq!(data[0]["owned_by"], "provider-team");
+        assert_eq!(data[0]["limit"], 4096);
+        assert_eq!(data[0]["context_length"], 32768);
+    }
+
+    /// A pinned provider-side id is fetched directly: the request targets
+    /// `/models/{pinned id}` and the card merges under our id.
+    #[test]
+    fn models_should_fetch_pinned_provider_model() {
+        let card = serde_json::json!({
+            "id": "provider-side",
+            "object": "model",
+            "created": 1700000000,
+            "status": { "value": "loaded" },
+            "limit": 8192
+        });
+        let (head, value) = capture_provider(
+            vec![ProviderModel {
+                id: "provider-side".to_string(),
+            }],
+            raw_response(200, &card.to_string()),
+            Call::List,
+        );
+        assert!(
+            head.starts_with("GET /v1/models/provider-side HTTP/1.1"),
+            "pinned enrichment must target the pinned id, got: {head}"
+        );
+
+        let data = value["data"].as_array().unwrap();
+        assert_eq!(data[0]["id"], "test-model");
+        assert_eq!(data[0]["status"]["value"], "loaded");
+        assert_eq!(data[0]["limit"], 8192);
+        // No `owned_by` on the card: falls back to the provider name.
+        assert_eq!(data[0]["owned_by"], "local");
+    }
+
+    /// `/v1/models/{id}` enriches the same way as the listing.
+    #[test]
+    fn model_should_merge_provider_card() {
+        // Unpinned provider: the enrichment scans the listing for the
+        // loaded entry, exactly as for `GET /v1/models`.
+        let listing = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "provider-side",
+                    "object": "model",
+                    "created": 1700000000,
+                    "status": { "value": "loaded" }
+                }
+            ]
+        });
+        let (_head, value) = capture_provider(
+            Vec::new(),
+            raw_response(200, &listing.to_string()),
+            Call::Model("test-model"),
+        );
+        assert_model_fields(&value);
+        assert_eq!(value["id"], "test-model");
+        assert_eq!(value["status"]["value"], "loaded");
+        assert_eq!(value["created"], 1700000000);
+    }
+
+    /// An unreachable provider leaves the model advertised with a non-loaded
+    /// status.
+    #[test]
+    fn models_should_mark_unreachable_provider_not_loaded() {
+        let value = body_json(smol::block_on(models(&config(), None)));
+        assert_eq!(value["data"][0]["status"]["value"], "not_loaded");
+    }
+
+    /// A non-200 provider answer counts as unavailable.
+    #[test]
+    fn models_should_mark_non_200_provider_not_loaded() {
+        let (_head, value) = capture_provider(
+            Vec::new(),
+            raw_response(500, "{}"),
+            Call::List,
+        );
+        assert_eq!(value["data"][0]["status"]["value"], "not_loaded");
     }
 }

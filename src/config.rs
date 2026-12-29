@@ -13,9 +13,9 @@ pub struct Config {
     /// Address the proxy listens on, e.g. `0.0.0.0:8080`.
     pub listen: String,
     /// Models advertised through `/v1/models` and routable for chat
-    /// completions; each model's `source` picks the serving provider.
+    /// completions; each model's `provider` picks the serving provider.
     pub models: Vec<Model>,
-    /// Upstream providers keyed by name; `models[].source` references these
+    /// Upstream providers keyed by name; `models[].provider` references these
     /// keys.
     pub providers: HashMap<String, Provider>,
 }
@@ -26,13 +26,13 @@ pub struct Model {
     /// Model id, as clients see it in requests and `/v1/models`.
     pub id: String,
     /// Name of the provider (a `providers` key) that serves this model.
-    pub source: String,
+    pub provider: String,
     /// Temperature applied to this model's chat completions; overrides the
     /// client-supplied one when set.
     #[serde(default)]
     pub temperature: Option<f64>,
-    /// Overrides the source provider name as `owned_by`; falls back to
-    /// `Model::source`.
+    /// Overrides the provider name as `owned_by`; falls back to
+    /// `Model::provider`.
     #[serde(default)]
     pub owned_by: Option<String>,
     /// Creation time in unix seconds; defaults to the proxy start time.
@@ -50,6 +50,28 @@ pub struct Provider {
     /// completions are sent to `{path}/chat/completions` of this URL, using
     /// the path verbatim; HTTP only (no TLS).
     pub url: String,
+    /// Provider-side models known to this provider. When the first entry
+    /// carries an `id`, it pins the provider-side model: `/v1/models`
+    /// enrichment queries that model directly, and chat completions replace
+    /// the requested model id with it instead of relying on the provider's
+    /// own routing.
+    #[serde(default)]
+    pub models: Vec<ProviderModel>,
+}
+
+/// A model known to a provider, referenced by its provider-side id.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProviderModel {
+    /// Model id as the provider knows it (e.g. the id in the provider's own
+    /// `/v1/models` listing).
+    pub id: String,
+}
+
+impl Provider {
+    /// The pinned provider-side model id, when `models[0]` is configured.
+    pub fn pinned_model_id(&self) -> Option<&str> {
+        self.models.first().map(|model| model.id.as_str())
+    }
 }
 
 impl Default for Config {
@@ -116,21 +138,26 @@ mod tests {
             "models": [
                 {
                     "id": "test-model",
-                    "source": "local",
+                    "provider": "local",
                     "temperature": 0.5
                 }
             ],
             "providers": {
-                "local": { "url": "http://llm:8080" }
+                "local": {
+                    "url": "http://llm:8080",
+                    "models": [ { "id": "provider-side-id" } ]
+                }
             }
         }"#;
         let config: Config = serde_json::from_str(raw).unwrap();
 
         assert_eq!(config.listen, "127.0.0.1:9000");
         let model = config.model("test-model").unwrap();
-        assert_eq!(model.source, "local");
+        assert_eq!(model.provider, "local");
         assert_eq!(model.temperature, Some(0.5));
-        assert_eq!(config.provider("local").unwrap().url, "http://llm:8080");
+        let provider = config.provider("local").unwrap();
+        assert_eq!(provider.url, "http://llm:8080");
+        assert_eq!(provider.pinned_model_id(), Some("provider-side-id"));
         assert!(config.model("nope").is_none());
         assert!(config.provider("nope").is_none());
     }
@@ -138,7 +165,7 @@ mod tests {
     #[test]
     fn should_default_optional_fields() {
         let raw = r#"{
-            "models": [ { "id": "m", "source": "local" } ],
+            "models": [ { "id": "m", "provider": "local" } ],
             "providers": { "local": { "url": "http://x" } }
         }"#;
         let config: Config = serde_json::from_str(raw).unwrap();
@@ -150,6 +177,8 @@ mod tests {
         assert_eq!(model.owned_by, None);
         assert_eq!(model.created, None);
         assert_eq!(model.shutdown_date, None);
+        // Missing `models` leaves the provider unpinned.
+        assert_eq!(config.provider("local").unwrap().pinned_model_id(), None);
     }
 
     #[test]

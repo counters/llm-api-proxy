@@ -1,4 +1,4 @@
-//! `POST /v1/chat/completions`: routing by model source, temperature
+//! `POST /v1/chat/completions`: routing by model provider, temperature
 //! override, and upstream forwarding.
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -13,11 +13,13 @@ use crate::upstream;
 /// Proxies `POST /v1/chat/completions` to the provider serving the requested
 /// model.
 ///
-/// The `model` field of the request selects a configured model; its `source`
+/// The `model` field of the request selects a configured model; its `provider`
 /// names the provider. The provider `url` is an OpenAI-compatible base: the
 /// upstream request targets `{base path}/chat/completions`, using the
 /// configured path verbatim (no prefix is invented). The model temperature
-/// (when set) always overrides the client-supplied one.
+/// (when set) always overrides the client-supplied one, and a pinned
+/// provider-side model id (`providers.<name>.models[0].id`) replaces the
+/// requested model id instead of relying on the provider's own routing.
 pub async fn chat<B>(req: Request<B>, config: &Config) -> Response<ResBody>
 where
     B: hyper::body::Body<Data = Bytes>,
@@ -48,7 +50,7 @@ where
         }
     };
 
-    // Route by the requested model: it must be configured, and its source
+    // Route by the requested model: it must be configured, and its provider
     // must name a configured provider.
     let model = value
         .get("model")
@@ -57,32 +59,38 @@ where
     let Some(model) = model else {
         return super::json(StatusCode::NOT_FOUND, br#"{"error":"model_not_found"}"#);
     };
-    let Some(provider) = config.provider(&model.source) else {
+    let Some(provider) = config.provider(&model.provider) else {
         eprintln!(
             "model '{}' references unknown provider '{}'",
-            model.id, model.source
+            model.id, model.provider
         );
         return super::service_unavailable();
     };
 
-    // The configured temperature always wins over the client-supplied one.
-    // Without an override the client bytes are forwarded as-is: no
-    // re-serialization, and the client's key order is preserved.
-    let body = match model.temperature {
-        Some(temperature) => {
+    // The configured temperature always wins over the client-supplied one,
+    // and a pinned provider-side id replaces the requested model id. Without
+    // either, the client bytes are forwarded as-is: no re-serialization, and
+    // the client's key order is preserved.
+    let pinned = provider.pinned_model_id();
+    let body = if model.temperature.is_some() || pinned.is_some() {
+        if let Some(temperature) = model.temperature {
             value["temperature"] = serde_json::json!(temperature);
-            match serde_json::to_vec(&value) {
-                // `Bytes::from` adopts the serialized buffer: no copy.
-                Ok(bytes) => Bytes::from(bytes),
-                Err(_) => {
-                    return super::json(
-                        StatusCode::BAD_REQUEST,
-                        br#"{"error":"invalid_json"}"#,
-                    )
-                }
+        }
+        if let Some(pinned) = pinned {
+            value["model"] = serde_json::json!(pinned);
+        }
+        match serde_json::to_vec(&value) {
+            // `Bytes::from` adopts the serialized buffer: no copy.
+            Ok(bytes) => Bytes::from(bytes),
+            Err(_) => {
+                return super::json(
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":"invalid_json"}"#,
+                )
             }
         }
-        None => raw,
+    } else {
+        raw
     };
 
     // Route relative to the provider's OpenAI-compatible base url; the base
@@ -123,7 +131,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Model, Provider};
+    use crate::config::{Model, Provider, ProviderModel};
     use std::collections::HashMap;
     use std::io::{Read, Write};
 
@@ -133,7 +141,7 @@ mod tests {
             listen: "127.0.0.1:8080".to_string(),
             models: vec![Model {
                 id: "test-model".to_string(),
-                source: "local".to_string(),
+                provider: "local".to_string(),
                 temperature: Some(0.5),
                 owned_by: None,
                 created: None,
@@ -143,6 +151,7 @@ mod tests {
                 "local".to_string(),
                 Provider {
                     url: "http://127.0.0.1:9".to_string(), // discard port: nothing listens
+                    models: Vec::new(),
                 },
             )]),
         }
@@ -185,14 +194,14 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
-    /// A configured model whose `source` names no provider fails with 503.
+    /// A configured model whose `provider` names no provider fails with 503.
     #[test]
-    fn chat_should_fail_when_source_has_no_provider() {
+    fn chat_should_fail_when_provider_is_unknown() {
         let config = Config {
             listen: "127.0.0.1:8080".to_string(),
             models: vec![Model {
                 id: "orphan".to_string(),
-                source: "nowhere".to_string(),
+                provider: "nowhere".to_string(),
                 temperature: None,
                 owned_by: None,
                 created: None,
@@ -209,8 +218,13 @@ mod tests {
     }
 
     /// Spins up a one-shot raw server, sends a chat completion built from
-    /// `body`, and returns the request body the upstream received.
-    fn capture_chat_body(body: &'static [u8]) -> String {
+    /// `body` through a provider configured with `provider_models` and model
+    /// `temperature`, and returns the request body the upstream received.
+    fn capture_chat_body_with(
+        provider_models: Vec<ProviderModel>,
+        temperature: Option<f64>,
+        body: &'static [u8],
+    ) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -255,8 +269,8 @@ mod tests {
                 listen: "127.0.0.1:8080".to_string(),
                 models: vec![Model {
                     id: "test-model".to_string(),
-                    source: "local".to_string(),
-                    temperature: Some(0.25),
+                    provider: "local".to_string(),
+                    temperature,
                     owned_by: None,
                     created: None,
                     shutdown_date: None,
@@ -265,6 +279,7 @@ mod tests {
                     "local".to_string(),
                     Provider {
                         url: format!("http://{addr}"),
+                        models: provider_models,
                     },
                 )]),
             };
@@ -279,8 +294,15 @@ mod tests {
         server.join().unwrap()
     }
 
-    /// Chat completions are routed through the model's `source` provider, and
-    /// the model temperature overrides the client-supplied one.
+    /// Spins up a one-shot raw server with an unpinned provider and a model
+    /// temperature override, and returns the request body the upstream
+    /// received.
+    fn capture_chat_body(body: &'static [u8]) -> String {
+        capture_chat_body_with(Vec::new(), Some(0.25), body)
+    }
+
+    /// Chat completions are routed through the model's `provider`, and the
+    /// model temperature overrides the client-supplied one.
     #[test]
     fn chat_should_route_by_model_and_apply_temperature() {
         let body = capture_chat_body(
@@ -290,5 +312,23 @@ mod tests {
         assert_eq!(value["model"], "test-model");
         assert_eq!(value["temperature"], 0.25);
         assert_eq!(value["messages"][0]["content"], "Hi");
+    }
+
+    /// A pinned provider-side model id replaces the requested model id in the
+    /// forwarded body, even without a temperature override; the remaining
+    /// client fields pass through untouched.
+    #[test]
+    fn chat_should_replace_model_with_pinned_provider_id() {
+        let body = capture_chat_body_with(
+            vec![ProviderModel {
+                id: "provider-side-id".to_string(),
+            }],
+            None,
+            br#"{"model":"test-model","messages":[{"role":"user","content":"Hi"}]}"#,
+        );
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["model"], "provider-side-id");
+        assert_eq!(value["messages"][0]["content"], "Hi");
+        assert!(value.get("temperature").is_none());
     }
 }
