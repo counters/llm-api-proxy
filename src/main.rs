@@ -178,14 +178,16 @@ where
         (hyper::Method::GET, "/health") | (hyper::Method::GET, "/healthz") => {
             health::handle(req).await.map(proxy::boxed)
         }
-        (hyper::Method::GET, "/v1/models") => match config.active_provider() {
-            Some(provider) => proxy::models(provider),
-            None => proxy::service_unavailable(),
-        },
-        (hyper::Method::POST, "/v1/chat/completions") => match config.active_provider() {
-            Some(provider) => proxy::chat(req, provider).await,
-            None => proxy::service_unavailable(),
-        },
+        (hyper::Method::GET, "/v1/models") => proxy::models(config, req.uri().query()),
+        // Everything after the prefix is the model id, so ids containing
+        // slashes work too.
+        (hyper::Method::GET, path)
+            if path.starts_with("/v1/models/") && path.len() > "/v1/models/".len() =>
+        {
+            let model_id = &path["/v1/models/".len()..];
+            proxy::model(config, model_id)
+        }
+        (hyper::Method::POST, "/v1/chat/completions") => proxy::chat(req, config).await,
         _ => proxy::not_found(),
     }
 }

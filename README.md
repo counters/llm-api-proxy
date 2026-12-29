@@ -1,6 +1,6 @@
 # LLM API Proxy
 
-OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) runtime + [hyper](https://docs.rs/hyper) 1.x (HTTP/1.1), with `smol-hyper` as the runtime bridge. Forwards chat completions to an upstream provider, injects the configured temperature, and streams SSE responses through chunk by chunk.
+OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) runtime + [hyper](https://docs.rs/hyper) 1.x (HTTP/1.1), with `smol-hyper` as the runtime bridge. Routes chat completions to the upstream provider configured for the requested model, injects the model temperature, and streams SSE responses through chunk by chunk.
 
 ## Requirements
 
@@ -8,31 +8,48 @@ OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) 
 
 ## Configuration
 
-`config.json` (path configurable via `--config`, default `./config.json`):
+`config.json` (path configurable via `--config`, default `./config.json`); a ready-to-adapt template lives in `config_sample.json`:
 
 ```json
 {
   "listen": "127.0.0.1:8080",
-  "providers": [
-    {
-      "name": "local",
-      "url": "http://llm:8080/v1",
-      "model": "local-model",
-      "temperature": 0.7
-    }
-  ]
+  "models": [
+    { "id": "local-model", "source": "local", "temperature": 0.7 }
+  ],
+  "providers": {
+    "local": { "url": "http://llm:8080/v1" }
+  }
 }
 ```
 
 | Field | Description |
 |---|---|
 | `listen` | Listen address; overridable by `PORT` env and `--port` |
-| `providers[].name` | Provider name, reported as `owned_by` in `/v1/models` |
-| `providers[].url` | OpenAI-compatible base URL. Chat completions go to `{url path}/chat/completions`, using the path verbatim (no prefix is added). HTTP only |
-| `providers[].model` | Model id advertised via `/v1/models` |
-| `providers[].temperature` | Applied to **every** chat completion request, overriding the client value |
+| `models` | Models advertised through `/v1/models` and routable for chat completions; each entry: `id` (required), `source` (required), `temperature`, `owned_by`, `created`, `shutdown_date` — see below |
+| `providers` | Map of provider name → config; `models[].source` references these keys |
+| `providers.<name>.url` | OpenAI-compatible base URL. Chat completions go to `{url path}/chat/completions`, using the path verbatim (no prefix is added). HTTP only |
 
-A missing or invalid config file falls back to defaults with a warning; proxy routes then answer `503` until a provider is configured. Only the **first** provider in the list is used for now.
+A missing or invalid config file falls back to defaults with a warning; `/v1/models` then lists nothing and chat completions answer `404` until models are configured.
+
+### Models
+
+The root `models` list drives both `/v1/models` and chat-completions routing: a request whose `model` matches an entry is forwarded to that entry's `source` provider.
+
+```json
+"models": [
+  { "id": "local-model", "source": "local", "owned_by": "local", "created": 1798445923, "shutdown_date": null },
+  { "id": "local-model-fast", "source": "local" }
+]
+```
+
+| Field | Description |
+|---|---|
+| `id` | Model id (required) |
+| `source` | Provider name (a `providers` key) that serves the model (required) |
+| `temperature` | Overrides the client-supplied temperature for this model's chat completions |
+| `owned_by` | Overrides the source provider name in `/v1/models`; falls back to `source` |
+| `created` | Creation time in unix seconds; defaults to the proxy start time |
+| `shutdown_date` | Date string forwarded as `shutdown_date`; `null` when unset |
 
 ## Run
 
@@ -57,15 +74,31 @@ Stop with `Ctrl+C` — the server stops accepting and shuts down gracefully.
 
 ### `GET /v1/models`
 
-Generated from the active provider config (the upstream is not contacted):
+Generated from the configured `models` list (the upstream is not contacted), following the OpenAI schema. Query parameters: `after` (cursor id), `limit` (1..=10000, default 10000), `order` (`asc`/`desc` by `created`, default `desc`); invalid values fall back to the defaults:
 
 ```json
-{"object": "list", "data": [{"id": "local-model", "object": "model", "created": 1798445923, "owned_by": "local"}]}
+{
+  "object": "list",
+  "data": [
+    {"id": "local-model", "object": "model", "created": 1798445923, "owned_by": "local", "shutdown_date": null}
+  ],
+  "has_more": false,
+  "first_id": "local-model",
+  "last_id": "local-model"
+}
+```
+
+### `GET /v1/models/{model_id}`
+
+Returns the model object for a known id (`404` otherwise):
+
+```json
+{"id": "local-model", "object": "model", "created": 1798445923, "owned_by": "local", "shutdown_date": null}
 ```
 
 ### `POST /v1/chat/completions`
 
-Proxied to the active provider: the upstream request targets `{providers[].url path}/chat/completions` (the configured base path is used verbatim). The configured `temperature` always overrides the client-supplied one; unknown models are forwarded as-is. Responses stream through: `stream: true` (SSE) passes chunk by chunk, buffered responses are delivered as they arrive.
+The `model` field selects a configured model; the request is proxied to that model's `source` provider: the upstream request targets `{providers.<source>.url path}/chat/completions` (the configured base path is used verbatim). The model's `temperature` always overrides the client-supplied one. An unknown model id returns `404` with `{"error": "model_not_found"}`. Responses stream through: `stream: true` (SSE) passes chunk by chunk, buffered responses are delivered as they arrive.
 
 Any other path or method returns `404` with `{"error": "not_found"}`.
 

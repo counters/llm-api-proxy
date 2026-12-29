@@ -181,10 +181,7 @@ mod tests {
 
         smol::block_on(async {
             let provider = Provider {
-                name: None,
                 url: format!("http://{addr}{url_suffix}"),
-                model: "test-model".to_string(),
-                temperature: None,
             };
             let req = hyper::Request::post(route)
                 .body(Full::new(Bytes::from_static(br#"{"model":"m"}"#)))

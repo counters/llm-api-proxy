@@ -1,5 +1,6 @@
-//! JSON configuration: listen address and upstream providers.
+//! JSON configuration: listen address, advertised models, upstream providers.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -11,32 +12,52 @@ use serde::Deserialize;
 pub struct Config {
     /// Address the proxy listens on, e.g. `0.0.0.0:8080`.
     pub listen: String,
-    /// Upstream providers; the first one is currently active.
-    pub providers: Vec<Provider>,
+    /// Models advertised through `/v1/models` and routable for chat
+    /// completions; each model's `source` picks the serving provider.
+    pub models: Vec<Model>,
+    /// Upstream providers keyed by name; `models[].source` references these
+    /// keys.
+    pub providers: HashMap<String, Provider>,
+}
+
+/// A model advertised through `/v1/models` and routable for chat completions.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Model {
+    /// Model id, as clients see it in requests and `/v1/models`.
+    pub id: String,
+    /// Name of the provider (a `providers` key) that serves this model.
+    pub source: String,
+    /// Temperature applied to this model's chat completions; overrides the
+    /// client-supplied one when set.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Overrides the source provider name as `owned_by`; falls back to
+    /// `Model::source`.
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    /// Creation time in unix seconds; defaults to the proxy start time.
+    #[serde(default)]
+    pub created: Option<u64>,
+    /// Shutdown date string, forwarded as `shutdown_date` (null when unset).
+    #[serde(default)]
+    pub shutdown_date: Option<String>,
 }
 
 /// A single OpenAI-compatible upstream provider.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Provider {
-    /// Human-readable provider name; used as `owned_by` in `/v1/models`.
-    #[serde(default)]
-    pub name: Option<String>,
     /// OpenAI-compatible base URL, e.g. `http://127.0.0.1:8080/v1`. Chat
     /// completions are sent to `{path}/chat/completions` of this URL, using
     /// the path verbatim; HTTP only (no TLS).
     pub url: String,
-    /// Model id advertised through `/v1/models`.
-    pub model: String,
-    /// Temperature applied to every chat completion request.
-    #[serde(default)]
-    pub temperature: Option<f64>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:8080".to_string(),
-            providers: Vec::new(),
+            models: Vec::new(),
+            providers: HashMap::new(),
         }
     }
 }
@@ -73,9 +94,14 @@ impl Config {
         }
     }
 
-    /// The provider currently serving requests: the first one in the list.
-    pub fn active_provider(&self) -> Option<&Provider> {
-        self.providers.first()
+    /// The model with the given id, if one is configured.
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        self.models.iter().find(|model| model.id == id)
+    }
+
+    /// The provider registered under `name`.
+    pub fn provider(&self, name: &str) -> Option<&Provider> {
+        self.providers.get(name)
     }
 }
 
@@ -87,35 +113,43 @@ mod tests {
     fn should_parse_full_config() {
         let raw = r#"{
             "listen": "127.0.0.1:9000",
-            "providers": [
+            "models": [
                 {
-                    "name": "local",
-                    "url": "http://llm:8080",
-                    "model": "test-model",
+                    "id": "test-model",
+                    "source": "local",
                     "temperature": 0.5
                 }
-            ]
+            ],
+            "providers": {
+                "local": { "url": "http://llm:8080" }
+            }
         }"#;
         let config: Config = serde_json::from_str(raw).unwrap();
 
         assert_eq!(config.listen, "127.0.0.1:9000");
-        let provider = config.active_provider().unwrap();
-        assert_eq!(provider.name.as_deref(), Some("local"));
-        assert_eq!(provider.url, "http://llm:8080");
-        assert_eq!(provider.model, "test-model");
-        assert_eq!(provider.temperature, Some(0.5));
+        let model = config.model("test-model").unwrap();
+        assert_eq!(model.source, "local");
+        assert_eq!(model.temperature, Some(0.5));
+        assert_eq!(config.provider("local").unwrap().url, "http://llm:8080");
+        assert!(config.model("nope").is_none());
+        assert!(config.provider("nope").is_none());
     }
 
     #[test]
     fn should_default_optional_fields() {
-        let raw = r#"{ "providers": [ { "url": "http://x", "model": "m" } ] }"#;
+        let raw = r#"{
+            "models": [ { "id": "m", "source": "local" } ],
+            "providers": { "local": { "url": "http://x" } }
+        }"#;
         let config: Config = serde_json::from_str(raw).unwrap();
 
         // Missing `listen` falls back to the config default.
         assert_eq!(config.listen, "127.0.0.1:8080");
-        let provider = config.active_provider().unwrap();
-        assert_eq!(provider.name, None);
-        assert_eq!(provider.temperature, None);
+        let model = config.model("m").unwrap();
+        assert_eq!(model.temperature, None);
+        assert_eq!(model.owned_by, None);
+        assert_eq!(model.created, None);
+        assert_eq!(model.shutdown_date, None);
     }
 
     #[test]
@@ -123,7 +157,8 @@ mod tests {
         let config = Config::load(Path::new("/nonexistent/config.json"));
 
         assert_eq!(config.listen, "127.0.0.1:8080");
-        assert!(config.active_provider().is_none());
+        assert!(config.models.is_empty());
+        assert!(config.providers.is_empty());
     }
 
     #[test]
@@ -134,6 +169,7 @@ mod tests {
         let config = Config::load(&path);
         let _ = fs::remove_file(&path);
 
-        assert!(config.active_provider().is_none());
+        assert!(config.models.is_empty());
+        assert!(config.providers.is_empty());
     }
 }

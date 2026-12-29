@@ -1,0 +1,15 @@
+{
+  "listen": "127.0.0.1:8080",
+  "models": [
+    {
+      "id": "local-model",
+      "source": "local",
+      "temperature": 0.7
+    }
+  ],
+  "providers": {
+    "local": {
+      "url": "http://127.0.0.1:8080/v1"
+    }
+  }
+}
