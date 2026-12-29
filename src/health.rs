@@ -30,7 +30,10 @@ pub async fn handle<B>(req: Request<B>) -> Response<Full<Bytes>> {
         req.method() == Method::GET && matches!(req.uri().path(), "/health" | "/healthz");
 
     if !is_health {
-        return json_response(StatusCode::NOT_FOUND, br#"{"error":"not_found"}"#);
+        return json_response(
+            StatusCode::NOT_FOUND,
+            Full::new(Bytes::from_static(br#"{"error":"not_found"}"#)),
+        );
     }
 
     let start = START.get_or_init(Instant::now);
@@ -41,19 +44,22 @@ pub async fn handle<B>(req: Request<B>) -> Response<Full<Bytes>> {
     };
 
     match serde_json::to_vec(&health) {
-        Ok(body) => json_response(StatusCode::OK, &body),
+        // `Bytes::from` adopts the serialized buffer: no copy.
+        Ok(body) => json_response(StatusCode::OK, Full::new(Bytes::from(body))),
         Err(err) => {
             eprintln!("health serialization error: {err}");
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                br#"{"error":"internal"}"#,
+                Full::new(Bytes::from_static(br#"{"error":"internal"}"#)),
             )
         }
     }
 }
 
-fn json_response(status: StatusCode, body: &[u8]) -> Response<Full<Bytes>> {
-    let mut res = Response::new(Full::new(Bytes::copy_from_slice(body)));
+/// Builds a JSON response; the `Full` body carries the bytes, so static
+/// literals and serialized buffers are both forwarded without copying.
+fn json_response(status: StatusCode, body: Full<Bytes>) -> Response<Full<Bytes>> {
+    let mut res = Response::new(body);
     *res.status_mut() = status;
     res.headers_mut().insert(CONTENT_TYPE, JSON_CONTENT_TYPE);
     res

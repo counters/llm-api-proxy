@@ -9,7 +9,7 @@
   ],
   "providers": {
     "local": {
-      "url": "http://127.0.0.1:8080/v1"
+      "url": "http://ip:8080/v1"
     }
   }
 }
