@@ -1,6 +1,19 @@
 # LLM API Proxy
 
-OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) runtime + [hyper](https://docs.rs/hyper) 1.x (HTTP/1.1), with `smol-hyper` as the runtime bridge. Routes chat completions to the upstream provider configured for the requested model, injects the model temperature, and streams SSE responses through chunk by chunk.
+An ultra-lightweight, minimalist proxy server for local OpenAI-compatible APIs, written in pure Rust: no C dependencies, no TLS libraries, no build scripts.
+
+## Features
+
+- OpenAI-compatible API: `POST /v1/chat/completions` and `GET /v1/models` with pagination (`after`/`limit`/`order`)
+- Model-based routing: each request is forwarded to the provider configured for the requested model
+- Provider-side model pinning: the proxy replaces the requested model id with the provider's own id
+- Per-model temperature override for chat completions
+- True streaming: SSE responses are forwarded chunk by chunk, never buffered
+- `/v1/models` enrichment with provider model cards, including load status (2 s timeout)
+- Health endpoints: `GET /health` / `GET /healthz` with uptime and version
+- Graceful shutdown on `Ctrl+C`
+- Zero-copy, zero-cost design: `Bytes` response bodies, `Arc<Config>` shared across requests, in-place header filtering
+- Debug builds log every outgoing provider request (headers and body; message contents are reduced unless `--show_content`)
 
 ## Requirements
 
@@ -28,10 +41,10 @@ OpenAI-compatible proxy server built on pure Rust: [smol](https://docs.rs/smol) 
 | Field | Description |
 |---|---|
 | `listen` | Listen address; overridable by `PORT` env and `--port` |
-| `models` | Models advertised through `/v1/models` and routable for chat completions; each entry: `id` (required), `provider` (required), `temperature`, `owned_by`, `created`, `shutdown_date` — see below |
+| `models` | Models advertised through `/v1/models` and routable for chat completions; each entry: `id` (required), `provider` (required), `temperature`, `owned_by`, `created`, `shutdown_date` (see below) |
 | `providers` | Map of provider name → config; `models[].provider` references these keys |
 | `providers.<name>.url` | OpenAI-compatible base URL. Chat completions go to `{url path}/chat/completions`, using the path verbatim (no prefix is added). HTTP only |
-| `providers.<name>.models` | Optional provider-side models; `models[0].id` pins the provider-side model — see below |
+| `providers.<name>.models` | Optional provider-side models; `models[0].id` pins the provider-side model (see below) |
 
 A missing or invalid config file falls back to defaults with a warning; `/v1/models` then lists nothing and chat completions answer `404` until models are configured.
 
@@ -73,7 +86,7 @@ cargo run -- --port 3000                  # override port
 PORT=3000 cargo run                       # port from environment
 ```
 
-Stop with `Ctrl+C` — the server stops accepting and shuts down gracefully.
+Stop with `Ctrl+C`: the server stops accepting and shuts down gracefully.
 
 Debug builds (`cargo run`) log incoming and outgoing requests to stderr; message contents are reduced to their first word plus `...`. Pass `--show_content` to log contents in full (debug builds only):
 
@@ -109,7 +122,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "local-model", "messages": [{"role": "user", "content": "Hi!"}], "stream": true}'
 ```
 
-To visually confirm chunks arrive incrementally (a timestamp per line), pipe through `while read` — pure bash:
+To visually confirm chunks arrive incrementally (a timestamp per line), pipe through `while read` (pure bash):
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/chat/completions \
