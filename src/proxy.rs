@@ -31,7 +31,7 @@ pub fn not_found() -> Response<ResBody> {
     json(StatusCode::NOT_FOUND, br#"{"error":"not_found"}"#)
 }
 
-/// `503` when a requested model's `source` names no configured provider.
+/// `503` when a requested model's `provider` names no configured provider.
 fn service_unavailable() -> Response<ResBody> {
     json(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -86,6 +86,13 @@ fn json_owned(status: StatusCode, bytes: Vec<u8>) -> Response<ResBody> {
 /// [`ResBody`].
 pub fn boxed(body: Full<Bytes>) -> ResBody {
     Box::new(InfallibleBody(body))
+}
+
+/// Builds the `Authorization: Bearer {token}` header value from a configured
+/// bare token (no `Bearer ` prefix in the config); `None` when the token is
+/// not a valid header value.
+fn bearer_header(token: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!("Bearer {token}")).ok()
 }
 
 /// Adapts an infallible body to [`ResBody`]'s `hyper::Error` error type.

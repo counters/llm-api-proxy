@@ -13,11 +13,16 @@ pub struct Config {
     /// Address the proxy listens on, e.g. `0.0.0.0:8080`.
     pub listen: String,
     /// Models advertised through `/v1/models` and routable for chat
-    /// completions; each model's `source` picks the serving provider.
+    /// completions; each model's `provider` picks the serving provider.
     pub models: Vec<Model>,
-    /// Upstream providers keyed by name; `models[].source` references these
+    /// Upstream providers keyed by name; `models[].provider` references these
     /// keys.
     pub providers: HashMap<String, Provider>,
+    /// Show full `messages[].content` in the debug request log; populated
+    /// from the `--show_content` CLI flag, never from the file
+    /// (`#[serde(skip)]`).
+    #[serde(skip)]
+    pub show_content: bool,
 }
 
 /// A model advertised through `/v1/models` and routable for chat completions.
@@ -26,13 +31,18 @@ pub struct Model {
     /// Model id, as clients see it in requests and `/v1/models`.
     pub id: String,
     /// Name of the provider (a `providers` key) that serves this model.
-    pub source: String,
+    pub provider: String,
+    /// Expected incoming `Authorization` token, bare (without the `Bearer `
+    /// prefix). When set, chat completions for this model require a matching
+    /// `Authorization: Bearer {token}` header; when unset, no check is made.
+    #[serde(default)]
+    pub token: Option<String>,
     /// Temperature applied to this model's chat completions; overrides the
     /// client-supplied one when set.
     #[serde(default)]
     pub temperature: Option<f64>,
-    /// Overrides the source provider name as `owned_by`; falls back to
-    /// `Model::source`.
+    /// Overrides the provider name as `owned_by`; falls back to
+    /// `Model::provider`.
     #[serde(default)]
     pub owned_by: Option<String>,
     /// Creation time in unix seconds; defaults to the proxy start time.
@@ -50,6 +60,33 @@ pub struct Provider {
     /// completions are sent to `{path}/chat/completions` of this URL, using
     /// the path verbatim; HTTP only (no TLS).
     pub url: String,
+    /// Outgoing `Authorization` token, bare (without the `Bearer ` prefix),
+    /// sent to the provider on every request. When unset, the incoming
+    /// `Authorization` header is forwarded as-is.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Provider-side models known to this provider. When the first entry
+    /// carries an `id`, it pins the provider-side model: `/v1/models`
+    /// enrichment queries that model directly, and chat completions replace
+    /// the requested model id with it instead of relying on the provider's
+    /// own routing.
+    #[serde(default)]
+    pub models: Vec<ProviderModel>,
+}
+
+/// A model known to a provider, referenced by its provider-side id.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProviderModel {
+    /// Model id as the provider knows it (e.g. the id in the provider's own
+    /// `/v1/models` listing).
+    pub id: String,
+}
+
+impl Provider {
+    /// The pinned provider-side model id, when `models[0]` is configured.
+    pub fn pinned_model_id(&self) -> Option<&str> {
+        self.models.first().map(|model| model.id.as_str())
+    }
 }
 
 impl Default for Config {
@@ -58,6 +95,7 @@ impl Default for Config {
             listen: "127.0.0.1:8080".to_string(),
             models: Vec::new(),
             providers: HashMap::new(),
+            show_content: false,
         }
     }
 }
@@ -116,21 +154,30 @@ mod tests {
             "models": [
                 {
                     "id": "test-model",
-                    "source": "local",
-                    "temperature": 0.5
+                    "provider": "local",
+                    "temperature": 0.5,
+                    "token": "client-key"
                 }
             ],
             "providers": {
-                "local": { "url": "http://llm:8080" }
+                "local": {
+                    "url": "http://llm:8080",
+                    "token": "provider-key",
+                    "models": [ { "id": "provider-side-id" } ]
+                }
             }
         }"#;
         let config: Config = serde_json::from_str(raw).unwrap();
 
         assert_eq!(config.listen, "127.0.0.1:9000");
         let model = config.model("test-model").unwrap();
-        assert_eq!(model.source, "local");
+        assert_eq!(model.provider, "local");
         assert_eq!(model.temperature, Some(0.5));
-        assert_eq!(config.provider("local").unwrap().url, "http://llm:8080");
+        assert_eq!(model.token.as_deref(), Some("client-key"));
+        let provider = config.provider("local").unwrap();
+        assert_eq!(provider.url, "http://llm:8080");
+        assert_eq!(provider.token.as_deref(), Some("provider-key"));
+        assert_eq!(provider.pinned_model_id(), Some("provider-side-id"));
         assert!(config.model("nope").is_none());
         assert!(config.provider("nope").is_none());
     }
@@ -138,7 +185,7 @@ mod tests {
     #[test]
     fn should_default_optional_fields() {
         let raw = r#"{
-            "models": [ { "id": "m", "source": "local" } ],
+            "models": [ { "id": "m", "provider": "local" } ],
             "providers": { "local": { "url": "http://x" } }
         }"#;
         let config: Config = serde_json::from_str(raw).unwrap();
@@ -147,9 +194,14 @@ mod tests {
         assert_eq!(config.listen, "127.0.0.1:8080");
         let model = config.model("m").unwrap();
         assert_eq!(model.temperature, None);
+        assert_eq!(model.token, None);
         assert_eq!(model.owned_by, None);
         assert_eq!(model.created, None);
         assert_eq!(model.shutdown_date, None);
+        // Missing `models` leaves the provider unpinned; missing tokens stay
+        // unset (open incoming, passthrough outgoing).
+        assert_eq!(config.provider("local").unwrap().pinned_model_id(), None);
+        assert_eq!(config.provider("local").unwrap().token, None);
     }
 
     #[test]

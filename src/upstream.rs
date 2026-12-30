@@ -182,6 +182,8 @@ mod tests {
         smol::block_on(async {
             let provider = Provider {
                 url: format!("http://{addr}{url_suffix}"),
+                models: Vec::new(),
+                token: None,
             };
             let req = hyper::Request::post(route)
                 .body(Full::new(Bytes::from_static(br#"{"model":"m"}"#)))
