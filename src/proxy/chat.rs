@@ -111,7 +111,16 @@ where
                 auth.to_str().unwrap_or("<invalid>")
             );
         }
-        eprintln!("[debug]   body: {}", String::from_utf8_lossy(&body));
+        // Message content is reduced to its first word plus `...` unless
+        // `--show_content` was passed.
+        let mut logged = value.clone();
+        if !config.show_content {
+            truncate_message_contents(&mut logged);
+        }
+        eprintln!(
+            "[debug]   body: {}",
+            serde_json::to_string(&logged).unwrap_or_default()
+        );
     }
 
     // Route relative to the provider's OpenAI-compatible base url; the base
@@ -149,6 +158,25 @@ where
     }
 }
 
+/// Reduces every string `messages[].content` in `value` to its first word
+/// followed by `...`; content of other shapes (e.g. multimodal arrays) is
+/// left untouched. Debug-log only.
+#[cfg(debug_assertions)]
+fn truncate_message_contents(value: &mut serde_json::Value) {
+    let Some(messages) = value.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    for message in messages {
+        // Compute the replacement as an owned String first, so the immutable
+        // borrow of `message` ends before the assignment below.
+        let Some(content) = message.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        let first_word = content.split_whitespace().next().unwrap_or_default();
+        message["content"] = serde_json::Value::String(format!("{first_word}..."));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +203,7 @@ mod tests {
                     models: Vec::new(),
                 },
             )]),
+            show_content: false,
         }
     }
 
@@ -229,6 +258,7 @@ mod tests {
                 shutdown_date: None,
             }],
             providers: HashMap::new(),
+            show_content: false,
         };
 
         let req = Request::post("/v1/chat/completions")
@@ -303,6 +333,7 @@ mod tests {
                         models: provider_models,
                     },
                 )]),
+                show_content: false,
             };
             let req = Request::post("/v1/chat/completions")
                 .body(Full::new(Bytes::from_static(body)))
@@ -351,5 +382,37 @@ mod tests {
         assert_eq!(value["model"], "provider-side-id");
         assert_eq!(value["messages"][0]["content"], "Hi");
         assert!(value.get("temperature").is_none());
+    }
+
+    /// Debug-log truncation: every string `messages[].content` is reduced to
+    /// its first word plus `...`; non-string content and missing `messages`
+    /// are left untouched, and other fields pass through.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn truncate_message_contents_should_keep_only_first_word() {
+        let mut value = serde_json::json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "Привет, как дела?"},
+                {"role": "user", "content": [{"type": "text", "text": "multimodal"}]},
+                {"role": "user"}
+            ]
+        });
+        truncate_message_contents(&mut value);
+
+        assert_eq!(value["messages"][0]["content"], "You...");
+        assert_eq!(value["messages"][1]["content"], "Привет,...");
+        // Non-string content is left untouched.
+        assert_eq!(value["messages"][2]["content"][0]["text"], "multimodal");
+        // A message without content is left untouched.
+        assert!(value["messages"][3].get("content").is_none());
+        // Fields outside `messages` pass through.
+        assert_eq!(value["model"], "test-model");
+
+        // No `messages` key: nothing happens, no panic.
+        let mut no_messages = serde_json::json!({"model": "m"});
+        truncate_message_contents(&mut no_messages);
+        assert_eq!(no_messages["model"], "m");
     }
 }

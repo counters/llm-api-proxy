@@ -18,6 +18,11 @@ pub struct Config {
     /// Upstream providers keyed by name; `models[].provider` references these
     /// keys.
     pub providers: HashMap<String, Provider>,
+    /// Show full `messages[].content` in the debug request log; populated
+    /// from the `--show_content` CLI flag, never from the file
+    /// (`#[serde(skip)]`).
+    #[serde(skip)]
+    pub show_content: bool,
 }
 
 /// A model advertised through `/v1/models` and routable for chat completions.
@@ -80,6 +85,7 @@ impl Default for Config {
             listen: "127.0.0.1:8080".to_string(),
             models: Vec::new(),
             providers: HashMap::new(),
+            show_content: false,
         }
     }
 }

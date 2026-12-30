@@ -301,6 +301,7 @@ mod tests {
                     models: Vec::new(),
                 },
             )]),
+            show_content: false,
         }
     }
 
@@ -345,6 +346,7 @@ mod tests {
                     models: Vec::new(),
                 },
             )]),
+            show_content: false,
         }
     }
 
@@ -416,6 +418,7 @@ mod tests {
                         models: provider_models,
                     },
                 )]),
+                show_content: false,
             };
             let res = match call {
                 Call::List => models(&config, None).await,
@@ -562,6 +565,7 @@ mod tests {
             listen: "127.0.0.1:8080".to_string(),
             models: Vec::new(),
             providers: HashMap::new(),
+            show_content: false,
         };
 
         let res = smol::block_on(models(&config, None));
