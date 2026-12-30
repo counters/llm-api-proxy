@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use http::header::AUTHORIZATION;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
@@ -159,24 +160,32 @@ async fn fetch_card(provider: &Provider) -> Option<serde_json::Value> {
 async fn fetch_card_inner(provider: &Provider) -> Option<serde_json::Value> {
     if let Some(pinned) = provider.pinned_model_id() {
         let uri = format!("/models/{pinned}");
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(uri.as_str())
-            .body(Full::new(Bytes::new()))
-            .ok()?;
+        let req = enrichment_request(&uri, provider)?;
         return get_json(provider, req).await;
     }
 
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/models")
-        .body(Full::new(Bytes::new()))
-        .ok()?;
+    let req = enrichment_request("/models", provider)?;
     let listing = get_json(provider, req).await?;
     let data = listing.get("data")?.as_array()?;
     data.iter()
         .find(|entry| entry["status"]["value"] == serde_json::json!("loaded"))
         .cloned()
+}
+
+/// Builds one enrichment GET, carrying the provider token as `Authorization`
+/// when the provider configures one; `None` when the token is not a valid
+/// header value (the fetch then proceeds unauthenticated and fails naturally).
+fn enrichment_request(uri: &str, provider: &Provider) -> Option<Request<Full<Bytes>>> {
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    if let Some(token) = &provider.token {
+        req.headers_mut()
+            .insert(AUTHORIZATION, super::bearer_header(token)?);
+    }
+    Some(req)
 }
 
 /// Sends `req` to the provider and parses a `200` JSON body; `None` on any
@@ -293,12 +302,14 @@ mod tests {
                 owned_by: None,
                 created: None,
                 shutdown_date: None,
+                token: None,
             }],
             providers: HashMap::from([(
                 "local".to_string(),
                 Provider {
                     url: "http://127.0.0.1:9".to_string(), // discard port: nothing listens
                     models: Vec::new(),
+                    token: None,
                 },
             )]),
             show_content: false,
@@ -329,6 +340,7 @@ mod tests {
                     owned_by: Some("team-a".to_string()),
                     created: Some(100),
                     shutdown_date: Some("2027-01-01".to_string()),
+                    token: None,
                 },
                 Model {
                     id: "beta".to_string(),
@@ -337,6 +349,7 @@ mod tests {
                     owned_by: None,
                     created: Some(200),
                     shutdown_date: None,
+                    token: None,
                 },
             ],
             providers: HashMap::from([(
@@ -344,6 +357,7 @@ mod tests {
                 Provider {
                     url: "http://127.0.0.1:9".to_string(),
                     models: Vec::new(),
+                    token: None,
                 },
             )]),
             show_content: false,
@@ -370,11 +384,13 @@ mod tests {
     }
 
     /// Spins up a one-shot raw server answering `response` under a provider
-    /// at `/v1`, runs `call` against the resulting config (one model
-    /// `test-model` served by `local` with `provider_models`), and returns
-    /// `(request head, parsed response body)`.
+    /// at `/v1` (optionally with an outgoing `provider_token`), runs `call`
+    /// against the resulting config (one model `test-model` served by `local`
+    /// with `provider_models`), and returns `(request head, parsed response
+    /// body)`.
     fn capture_provider(
         provider_models: Vec<ProviderModel>,
+        provider_token: Option<&'static str>,
         response: String,
         call: Call,
     ) -> (String, serde_json::Value) {
@@ -410,12 +426,14 @@ mod tests {
                     owned_by: None,
                     created: None,
                     shutdown_date: None,
+                    token: None,
                 }],
                 providers: HashMap::from([(
                     "local".to_string(),
                     Provider {
                         url: format!("http://{addr}/v1"),
                         models: provider_models,
+                        token: provider_token.map(str::to_string),
                     },
                 )]),
                 show_content: false,
@@ -619,6 +637,7 @@ mod tests {
         });
         let (head, value) = capture_provider(
             Vec::new(),
+            None,
             raw_response(200, &listing.to_string()),
             Call::List,
         );
@@ -652,6 +671,7 @@ mod tests {
             vec![ProviderModel {
                 id: "provider-side".to_string(),
             }],
+            None,
             raw_response(200, &card.to_string()),
             Call::List,
         );
@@ -686,6 +706,7 @@ mod tests {
         });
         let (_head, value) = capture_provider(
             Vec::new(),
+            None,
             raw_response(200, &listing.to_string()),
             Call::Model("test-model"),
         );
@@ -708,9 +729,37 @@ mod tests {
     fn models_should_mark_non_200_provider_not_loaded() {
         let (_head, value) = capture_provider(
             Vec::new(),
+            None,
             raw_response(500, "{}"),
             Call::List,
         );
         assert_eq!(value["data"][0]["status"]["value"], "not_loaded");
+    }
+
+    /// A configured provider token rides along on the enrichment request.
+    #[test]
+    fn models_should_send_provider_token_on_enrichment() {
+        let listing = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "provider-side",
+                    "object": "model",
+                    "created": 1700000000,
+                    "status": { "value": "loaded" }
+                }
+            ]
+        });
+        let (head, value) = capture_provider(
+            Vec::new(),
+            Some("provider-key"),
+            raw_response(200, &listing.to_string()),
+            Call::List,
+        );
+        assert!(
+            head.to_ascii_lowercase().contains("authorization: bearer provider-key"),
+            "enrichment must carry the provider token, got: {head}"
+        );
+        assert_eq!(value["data"][0]["status"]["value"], "loaded");
     }
 }

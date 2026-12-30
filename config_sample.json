@@ -4,12 +4,14 @@
     {
       "id": "local-model",
       "provider": "local",
-      "temperature": 0.7
+      "temperature": 0.7,
+      "token": "client-api-key"
     }
   ],
   "providers": {
     "local": {
       "url": "http://ip:8080/v1",
+      "token": "provider-api-key",
       "models": [
         { "id": "provider-side-model-id" }
       ]

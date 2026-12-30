@@ -2,6 +2,8 @@
 //! override, and upstream forwarding.
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
+#[cfg(debug_assertions)]
+use http::header::HeaderValue;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
@@ -14,7 +16,11 @@ use crate::upstream;
 /// model.
 ///
 /// The `model` field of the request selects a configured model; its `provider`
-/// names the provider. The provider `url` is an OpenAI-compatible base: the
+/// names the provider. A model `token`, when set, requires the incoming
+/// `Authorization: Bearer {token}` header to match (401 otherwise); a model
+/// without one is open. A provider `token`, when set, replaces the incoming
+/// `Authorization` on the way out; otherwise the client's header passes
+/// through as-is. The provider `url` is an OpenAI-compatible base: the
 /// upstream request targets `{base path}/chat/completions`, using the
 /// configured path verbatim (no prefix is invented). The model temperature
 /// (when set) always overrides the client-supplied one, and a pinned
@@ -30,15 +36,18 @@ where
 
     // Debug builds log the incoming request; capture its headers now, while
     // `req` is still alive. Release builds compile all logging out entirely.
+    // `Authorization` is masked so client tokens never reach the log.
     #[cfg(debug_assertions)]
     let incoming_headers: Vec<(String, String)> = req
         .headers()
         .iter()
         .map(|(name, value)| {
-            (
-                name.as_str().to_owned(),
-                value.to_str().unwrap_or("<invalid>").to_owned(),
-            )
+            let value = if *name == AUTHORIZATION {
+                mask_header_value(value)
+            } else {
+                value.to_str().unwrap_or("<invalid>").to_owned()
+            };
+            (name.as_str().to_owned(), value)
         })
         .collect();
 
@@ -84,6 +93,27 @@ where
     let Some(model) = model else {
         return super::json(StatusCode::NOT_FOUND, br#"{"error":"model_not_found"}"#);
     };
+
+    // A model with a configured token requires a matching incoming
+    // `Authorization: Bearer {token}`; a model without one is open. The
+    // scheme is case-insensitive per RFC 9110, the token itself is not.
+    if let Some(token) = &model.token {
+        let authorized = authorization
+            .as_ref()
+            .is_some_and(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|header| header.split_once(' '))
+                    .is_some_and(|(scheme, credentials)| {
+                        scheme.eq_ignore_ascii_case("bearer") && credentials == token
+                    })
+            });
+        if !authorized {
+            return super::json(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
+        }
+    }
+
     let Some(provider) = config.provider(&model.provider) else {
         eprintln!(
             "model '{}' references unknown provider '{}'",
@@ -118,6 +148,25 @@ where
         raw
     };
 
+    // The provider token, when configured, replaces the incoming one; without
+    // it the client's `Authorization` passes through as-is.
+    let outgoing_auth = match &provider.token {
+        Some(token) => match super::bearer_header(token) {
+            Some(value) => Some(value),
+            None => {
+                eprintln!(
+                    "provider '{}' has a token that is not a valid header value",
+                    model.provider
+                );
+                return super::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    br#"{"error":"internal"}"#,
+                );
+            }
+        },
+        None => authorization,
+    };
+
     // Debug builds log every outgoing provider request; release builds
     // compile this block out entirely (no logging code in the binary).
     #[cfg(debug_assertions)]
@@ -130,11 +179,8 @@ where
                 ct.to_str().unwrap_or("<invalid>")
             );
         }
-        if let Some(auth) = authorization.as_ref() {
-            eprintln!(
-                "[debug]   authorization: {}",
-                auth.to_str().unwrap_or("<invalid>")
-            );
+        if let Some(auth) = outgoing_auth.as_ref() {
+            eprintln!("[debug]   authorization: {}", mask_header_value(auth));
         }
         log_body(&value, config.show_content);
     }
@@ -158,7 +204,7 @@ where
     if let Some(value) = content_type {
         upstream_req.headers_mut().insert(CONTENT_TYPE, value);
     }
-    if let Some(value) = authorization {
+    if let Some(value) = outgoing_auth {
         upstream_req.headers_mut().insert(AUTHORIZATION, value);
     }
 
@@ -171,6 +217,27 @@ where
                 br#"{"error":"upstream_unavailable"}"#,
             )
         }
+    }
+}
+
+/// Masks an `Authorization` header value for the debug log: the scheme stays
+/// visible, the credential is reduced to a short head and tail so tokens do
+/// not leak into logs. Debug-log only.
+#[cfg(debug_assertions)]
+fn mask_header_value(value: &HeaderValue) -> String {
+    let Ok(header) = value.to_str() else {
+        return "<invalid>".to_string();
+    };
+    let Some((scheme, credentials)) = header.split_once(' ') else {
+        return "***".to_string();
+    };
+    let total = credentials.chars().count();
+    if total > 12 {
+        let head: String = credentials.chars().take(4).collect();
+        let tail: String = credentials.chars().skip(total - 4).collect();
+        format!("{scheme} {head}...{tail}")
+    } else {
+        "***".to_string()
     }
 }
 
@@ -226,12 +293,14 @@ mod tests {
                 owned_by: None,
                 created: None,
                 shutdown_date: None,
+                token: None,
             }],
             providers: HashMap::from([(
                 "local".to_string(),
                 Provider {
                     url: "http://127.0.0.1:9".to_string(), // discard port: nothing listens
                     models: Vec::new(),
+                    token: None,
                 },
             )]),
             show_content: false,
@@ -287,6 +356,7 @@ mod tests {
                 owned_by: None,
                 created: None,
                 shutdown_date: None,
+                token: None,
             }],
             providers: HashMap::new(),
             show_content: false,
@@ -299,14 +369,139 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// Config factory for the auth tests: one model `test-model` (optional
+    /// incoming token) served by provider `local` (optional outgoing token).
+    fn auth_config(
+        model_token: Option<&'static str>,
+        provider_token: Option<&'static str>,
+    ) -> impl FnOnce(String) -> Config {
+        move |url| Config {
+            listen: "127.0.0.1:8080".to_string(),
+            models: vec![Model {
+                id: "test-model".to_string(),
+                provider: "local".to_string(),
+                temperature: None,
+                owned_by: None,
+                created: None,
+                shutdown_date: None,
+                token: model_token.map(str::to_string),
+            }],
+            providers: HashMap::from([(
+                "local".to_string(),
+                Provider {
+                    url,
+                    models: Vec::new(),
+                    token: provider_token.map(str::to_string),
+                },
+            )]),
+            show_content: false,
+        }
+    }
+
+    /// A request for a token-protected model without a matching
+    /// `Authorization` header is rejected with 401 before anything is
+    /// forwarded.
+    #[test]
+    fn chat_should_reject_missing_or_wrong_token() {
+        let config = auth_config(Some("client-key"), None)("http://127.0.0.1:9".to_string());
+
+        // No Authorization header at all.
+        let req = Request::post("/v1/chat/completions")
+            .body(Full::new(Bytes::from_static(br#"{"model":"test-model"}"#)))
+            .unwrap();
+        let res = smol::block_on(chat(req, &config));
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token.
+        let mut req = Request::post("/v1/chat/completions")
+            .body(Full::new(Bytes::from_static(br#"{"model":"test-model"}"#)))
+            .unwrap();
+        req.headers_mut()
+            .insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        let res = smol::block_on(chat(req, &config));
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Right scheme, wrong credentials: the token itself is case-sensitive.
+        let mut req = Request::post("/v1/chat/completions")
+            .body(Full::new(Bytes::from_static(br#"{"model":"test-model"}"#)))
+            .unwrap();
+        req.headers_mut()
+            .insert(AUTHORIZATION, "Bearer CLIENT-KEY".parse().unwrap());
+        let res = smol::block_on(chat(req, &config));
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A matching `Bearer {token}` header passes the check; the scheme is
+    /// case-insensitive, so `bearer` works too. A model without a token stays
+    /// open (the other tests send no auth and reach the upstream).
+    #[test]
+    fn chat_should_accept_matching_token() {
+        let body = br#"{"model":"test-model","messages":[{"role":"user","content":"Hi"}]}"#;
+
+        let (_, upstream_body) = capture_chat(
+            auth_config(Some("client-key"), None),
+            Some("Bearer client-key"),
+            body,
+        );
+        let value: serde_json::Value = serde_json::from_str(&upstream_body).unwrap();
+        assert_eq!(value["model"], "test-model");
+
+        // Lowercase `bearer` scheme.
+        let (_, upstream_body) = capture_chat(
+            auth_config(Some("client-key"), None),
+            Some("bearer client-key"),
+            body,
+        );
+        let value: serde_json::Value = serde_json::from_str(&upstream_body).unwrap();
+        assert_eq!(value["model"], "test-model");
+    }
+
+    /// The provider token replaces the incoming `Authorization` on the way
+    /// out; without a provider token the incoming one passes through as-is.
+    #[test]
+    fn chat_should_apply_provider_token() {
+        let body = br#"{"model":"test-model","messages":[]}"#;
+
+        // The provider token is sent even without an incoming Authorization.
+        let (head, _) = capture_chat(auth_config(None, Some("provider-key")), None, body);
+        assert!(
+            head.to_ascii_lowercase().contains("authorization: bearer provider-key"),
+            "upstream must receive the provider token, got: {head}"
+        );
+
+        // The provider token overrides a different incoming one.
+        let (head, _) = capture_chat(
+            auth_config(Some("client-key"), Some("provider-key")),
+            Some("Bearer client-key"),
+            body,
+        );
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer provider-key"));
+        assert!(!head.contains("client-key"));
+
+        // Without a provider token the incoming one passes through.
+        let (head, _) = capture_chat(
+            auth_config(None, None),
+            Some("Bearer client-key"),
+            body,
+        );
+        assert!(
+            head.to_ascii_lowercase().contains("authorization: bearer client-key"),
+            "incoming Authorization must pass through, got: {head}"
+        );
+    }
+
     /// Spins up a one-shot raw server, sends a chat completion built from
-    /// `body` through a provider configured with `provider_models` and model
-    /// `temperature`, and returns the request body the upstream received.
-    fn capture_chat_body_with(
-        provider_models: Vec<ProviderModel>,
-        temperature: Option<f64>,
+    /// `body` through `make_config` (given the provider url), optionally
+    /// carrying an `Authorization` header, and returns the `(request head,
+    /// request body)` the upstream received. Only use it for requests that
+    /// reach the upstream: the one-shot server waits for exactly one
+    /// connection.
+    fn capture_chat(
+        make_config: impl FnOnce(String) -> Config,
+        authorization: Option<&str>,
         body: &'static [u8],
-    ) -> String {
+    ) -> (String, String) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -343,11 +538,39 @@ mod tests {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
                 .unwrap();
-            String::from_utf8_lossy(&buf[head_end..head_end + content_length]).into_owned()
+            (
+                head,
+                String::from_utf8_lossy(&buf[head_end..head_end + content_length]).into_owned(),
+            )
         });
 
+        let config = make_config(format!("http://{addr}"));
         smol::block_on(async {
-            let config = Config {
+            let mut req = Request::post("/v1/chat/completions")
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap();
+            if let Some(authorization) = authorization {
+                req.headers_mut()
+                    .insert(AUTHORIZATION, authorization.parse().unwrap());
+            }
+            let res = chat(req, &config).await;
+            // Consume the response so the connection task finishes cleanly.
+            let _ = res.into_body().collect().await;
+        });
+
+        server.join().unwrap()
+    }
+
+    /// Spins up a one-shot raw server, sends a chat completion built from
+    /// `body` through a provider configured with `provider_models` and model
+    /// `temperature`, and returns the request body the upstream received.
+    fn capture_chat_body_with(
+        provider_models: Vec<ProviderModel>,
+        temperature: Option<f64>,
+        body: &'static [u8],
+    ) -> String {
+        capture_chat(
+            move |url| Config {
                 listen: "127.0.0.1:8080".to_string(),
                 models: vec![Model {
                     id: "test-model".to_string(),
@@ -356,25 +579,22 @@ mod tests {
                     owned_by: None,
                     created: None,
                     shutdown_date: None,
+                    token: None,
                 }],
                 providers: HashMap::from([(
                     "local".to_string(),
                     Provider {
-                        url: format!("http://{addr}"),
+                        url,
                         models: provider_models,
+                        token: None,
                     },
                 )]),
                 show_content: false,
-            };
-            let req = Request::post("/v1/chat/completions")
-                .body(Full::new(Bytes::from_static(body)))
-                .unwrap();
-            let res = chat(req, &config).await;
-            // Consume the response so the connection task finishes cleanly.
-            let _ = res.into_body().collect().await;
-        });
-
-        server.join().unwrap()
+            },
+            None,
+            body,
+        )
+        .1
     }
 
     /// Spins up a one-shot raw server with an unpinned provider and a model
@@ -445,5 +665,20 @@ mod tests {
         let mut no_messages = serde_json::json!({"model": "m"});
         truncate_message_contents(&mut no_messages);
         assert_eq!(no_messages["model"], "m");
+    }
+
+    /// Debug-log masking: the scheme stays, the credential is reduced to a
+    /// short head and tail; short or scheme-less values are fully masked.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn mask_header_value_should_keep_only_head_and_tail() {
+        let value = HeaderValue::from_str("Bearer sk-1234567890abcdef").unwrap();
+        assert_eq!(mask_header_value(&value), "Bearer sk-1...cdef");
+
+        let short = HeaderValue::from_str("Bearer short").unwrap();
+        assert_eq!(mask_header_value(&short), "***");
+
+        let no_scheme = HeaderValue::from_str("no-scheme").unwrap();
+        assert_eq!(mask_header_value(&no_scheme), "***");
     }
 }

@@ -32,6 +32,11 @@ pub struct Model {
     pub id: String,
     /// Name of the provider (a `providers` key) that serves this model.
     pub provider: String,
+    /// Expected incoming `Authorization` token, bare (without the `Bearer `
+    /// prefix). When set, chat completions for this model require a matching
+    /// `Authorization: Bearer {token}` header; when unset, no check is made.
+    #[serde(default)]
+    pub token: Option<String>,
     /// Temperature applied to this model's chat completions; overrides the
     /// client-supplied one when set.
     #[serde(default)]
@@ -55,6 +60,11 @@ pub struct Provider {
     /// completions are sent to `{path}/chat/completions` of this URL, using
     /// the path verbatim; HTTP only (no TLS).
     pub url: String,
+    /// Outgoing `Authorization` token, bare (without the `Bearer ` prefix),
+    /// sent to the provider on every request. When unset, the incoming
+    /// `Authorization` header is forwarded as-is.
+    #[serde(default)]
+    pub token: Option<String>,
     /// Provider-side models known to this provider. When the first entry
     /// carries an `id`, it pins the provider-side model: `/v1/models`
     /// enrichment queries that model directly, and chat completions replace
@@ -145,12 +155,14 @@ mod tests {
                 {
                     "id": "test-model",
                     "provider": "local",
-                    "temperature": 0.5
+                    "temperature": 0.5,
+                    "token": "client-key"
                 }
             ],
             "providers": {
                 "local": {
                     "url": "http://llm:8080",
+                    "token": "provider-key",
                     "models": [ { "id": "provider-side-id" } ]
                 }
             }
@@ -161,8 +173,10 @@ mod tests {
         let model = config.model("test-model").unwrap();
         assert_eq!(model.provider, "local");
         assert_eq!(model.temperature, Some(0.5));
+        assert_eq!(model.token.as_deref(), Some("client-key"));
         let provider = config.provider("local").unwrap();
         assert_eq!(provider.url, "http://llm:8080");
+        assert_eq!(provider.token.as_deref(), Some("provider-key"));
         assert_eq!(provider.pinned_model_id(), Some("provider-side-id"));
         assert!(config.model("nope").is_none());
         assert!(config.provider("nope").is_none());
@@ -180,11 +194,14 @@ mod tests {
         assert_eq!(config.listen, "127.0.0.1:8080");
         let model = config.model("m").unwrap();
         assert_eq!(model.temperature, None);
+        assert_eq!(model.token, None);
         assert_eq!(model.owned_by, None);
         assert_eq!(model.created, None);
         assert_eq!(model.shutdown_date, None);
-        // Missing `models` leaves the provider unpinned.
+        // Missing `models` leaves the provider unpinned; missing tokens stay
+        // unset (open incoming, passthrough outgoing).
         assert_eq!(config.provider("local").unwrap().pinned_model_id(), None);
+        assert_eq!(config.provider("local").unwrap().token, None);
     }
 
     #[test]

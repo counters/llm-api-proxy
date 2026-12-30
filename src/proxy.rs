@@ -88,6 +88,13 @@ pub fn boxed(body: Full<Bytes>) -> ResBody {
     Box::new(InfallibleBody(body))
 }
 
+/// Builds the `Authorization: Bearer {token}` header value from a configured
+/// bare token (no `Bearer ` prefix in the config); `None` when the token is
+/// not a valid header value.
+fn bearer_header(token: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!("Bearer {token}")).ok()
+}
+
 /// Adapts an infallible body to [`ResBody`]'s `hyper::Error` error type.
 struct InfallibleBody(Full<Bytes>);
 
