@@ -64,7 +64,7 @@ The root `models` list drives both `/v1/models` and chat-completions routing: a 
 ```json
 "models": [
   { "id": "local-model", "provider": "local", "token": "client-api-key", "owned_by": "local", "created": 1798445923, "shutdown_date": null },
-  { "id": "local-model-open", "provider": "local" }
+  { "id": "open-model", "provider": "local" }
 ]
 ```
 
@@ -89,7 +89,7 @@ When no id is pinned, enrichment falls back to `GET {url path}/models` and picks
 
 ### Authentication
 
-Tokens in the config are bare (`"sk-..."`); the proxy adds the `Bearer ` prefix itself, both when checking incoming requests and when sending them to a provider.
+Tokens in the config are bare (`"sk-..."`): the proxy adds the `Bearer ` prefix itself when sending a token to a provider, and expects clients to carry `Authorization: Bearer {token}` when checking one.
 
 - **Incoming (`models[].token`)**: `POST /v1/chat/completions` for a token-protected model must carry `Authorization: Bearer {token}`, otherwise `401 {"error":"unauthorized"}`. The scheme is case-insensitive, the token itself is not. A model without a token is open. Only chat completions are protected: `/v1/models` and `/health` stay open.
 - **Outgoing (`providers.<name>.token`)**: when set, every request to this provider (chat completions and `/v1/models` enrichment) carries `Authorization: Bearer {token}`, replacing the incoming header. When unset, the client's `Authorization` passes through as-is.
@@ -122,7 +122,7 @@ cargo run -- --show_content
 `200 OK`:
 
 ```json
-{"status": "ok", "uptime_secs": 42, "version": "0.1.0"}
+{"status": "ok", "uptime_secs": 42, "version": "<crate version>"}
 ```
 
 Any other path or method returns `404` with `{"error": "not_found"}`.
