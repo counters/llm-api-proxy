@@ -28,6 +28,20 @@ where
     let content_type = req.headers().get(CONTENT_TYPE).cloned();
     let authorization = req.headers().get(AUTHORIZATION).cloned();
 
+    // Debug builds log the incoming request; capture its headers now, while
+    // `req` is still alive. Release builds compile all logging out entirely.
+    #[cfg(debug_assertions)]
+    let incoming_headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or("<invalid>").to_owned(),
+            )
+        })
+        .collect();
+
     let raw = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
@@ -49,6 +63,17 @@ where
             )
         }
     };
+
+    // Debug builds log the incoming request before routing, so even requests
+    // rejected below still show up in the log.
+    #[cfg(debug_assertions)]
+    {
+        eprintln!("[debug] ← POST /v1/chat/completions");
+        for (name, header_value) in &incoming_headers {
+            eprintln!("[debug]   {name}: {header_value}");
+        }
+        log_body(&value, config.show_content);
+    }
 
     // Route by the requested model: it must be configured, and its provider
     // must name a configured provider.
@@ -111,16 +136,7 @@ where
                 auth.to_str().unwrap_or("<invalid>")
             );
         }
-        // Message content is reduced to its first word plus `...` unless
-        // `--show_content` was passed.
-        let mut logged = value.clone();
-        if !config.show_content {
-            truncate_message_contents(&mut logged);
-        }
-        eprintln!(
-            "[debug]   body: {}",
-            serde_json::to_string(&logged).unwrap_or_default()
-        );
+        log_body(&value, config.show_content);
     }
 
     // Route relative to the provider's OpenAI-compatible base url; the base
@@ -156,6 +172,21 @@ where
             )
         }
     }
+}
+
+/// Prints `value` as a request body line in the debug log, reducing every
+/// string `messages[].content` to its first word plus `...` unless
+/// `--show_content` was passed.
+#[cfg(debug_assertions)]
+fn log_body(value: &serde_json::Value, show_content: bool) {
+    let mut logged = value.clone();
+    if !show_content {
+        truncate_message_contents(&mut logged);
+    }
+    eprintln!(
+        "[debug]   body: {}",
+        serde_json::to_string(&logged).unwrap_or_default()
+    );
 }
 
 /// Reduces every string `messages[].content` in `value` to its first word

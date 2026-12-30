@@ -75,6 +75,12 @@ PORT=3000 cargo run                       # port from environment
 
 Stop with `Ctrl+C` — the server stops accepting and shuts down gracefully.
 
+Debug builds (`cargo run`) log incoming and outgoing requests to stderr; message contents are reduced to their first word plus `...`. Pass `--show_content` to log contents in full (debug builds only):
+
+```sh
+cargo run -- --show_content
+```
+
 ## Endpoints
 
 ### `GET /health` (alias: `GET /healthz`)
