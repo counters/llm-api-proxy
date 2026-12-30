@@ -29,11 +29,15 @@ An ultra-lightweight, minimalist proxy server for local OpenAI-compatible APIs, 
   "listen": "127.0.0.1:8080",
   "models": [
     { "id": "local-model", "provider": "local", "temperature": 0.7, "token": "client-api-key" },
-    { "id": "open-model", "provider": "local" }
+    { "id": "open-model", "provider": "local" },
+    { "id": "remote-model", "provider": "remote" }
   ],
   "providers": {
     "local": {
-      "url": "http://llm:8080/v1",
+      "url": "http://llm:8080/v1"
+    },
+    "remote": {
+      "url": "http://remote:8080/v1",
       "token": "provider-api-key",
       "models": [ { "id": "provider-side-model-id" } ]
     }
