@@ -91,43 +91,6 @@ cargo run -- --show_content
 {"status": "ok", "uptime_secs": 42, "version": "0.1.0"}
 ```
 
-### `GET /v1/models`
-
-Generated from the configured `models` list, enriched with each model's provider card (see below), following the OpenAI schema. Query parameters: `after` (cursor id), `limit` (1..=10000, default 10000), `order` (`asc`/`desc` by `created`, default `desc`); invalid values fall back to the defaults:
-
-```json
-{
-  "object": "list",
-  "data": [
-    {"id": "local-model", "object": "model", "created": 1798445923, "owned_by": "local", "shutdown_date": null, "status": {"value": "loaded"}}
-  ],
-  "has_more": false,
-  "first_id": "local-model",
-  "last_id": "local-model"
-}
-```
-
-### `GET /v1/models/{model_id}`
-
-Returns the model object for a known id (`404` otherwise), enriched the same way:
-
-```json
-{"id": "local-model", "object": "model", "created": 1798445923, "owned_by": "local", "shutdown_date": null, "status": {"value": "loaded"}}
-```
-
-### Provider enrichment
-
-Both models endpoints enrich every advertised model with data from its provider (2-second timeout per provider request):
-
-- If `providers.<name>.models[0].id` is pinned, the card is fetched via `GET {url path}/models/{pinned id}`.
-- Otherwise the provider listing `GET {url path}/models` is fetched and the first entry whose `status.value` is `"loaded"` is used.
-- Merged fields: `id` stays the configured one; `created` prefers the config, then the card, then the proxy start time; `owned_by` prefers the config, then the card, then the provider name; `shutdown_date` comes from the config only; everything else on the card (`status`, `limit`, `meta`, `architecture`, …) passes through as-is.
-- When the provider is unreachable, times out, answers non-200, or has no loaded entry, the model is advertised with `status: {"value": "not_loaded"}` and no provider fields. The OpenAI spec has no model `status` field; the convention follows the provider's own `status.value`.
-
-### `POST /v1/chat/completions`
-
-The `model` field selects a configured model; the request is proxied to that model's `provider`: the upstream request targets `{providers.<provider>.url path}/chat/completions` (the configured base path is used verbatim). The model's `temperature` always overrides the client-supplied one, and a pinned provider-side id (`providers.<provider>.models[0].id`) replaces the requested `model` id in the forwarded body. An unknown model id returns `404` with `{"error": "model_not_found"}`. Responses stream through: `stream: true` (SSE) passes chunk by chunk, buffered responses are delivered as they arrive.
-
 Any other path or method returns `404` with `{"error": "not_found"}`.
 
 ## Test
