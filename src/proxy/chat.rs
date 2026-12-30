@@ -93,6 +93,27 @@ where
         raw
     };
 
+    // Debug builds log every outgoing provider request; release builds
+    // compile this block out entirely (no logging code in the binary).
+    #[cfg(debug_assertions)]
+    {
+        let base = provider.url.trim_end_matches('/');
+        eprintln!("[debug] → POST {base}/chat/completions");
+        if let Some(ct) = content_type.as_ref() {
+            eprintln!(
+                "[debug]   content-type: {}",
+                ct.to_str().unwrap_or("<invalid>")
+            );
+        }
+        if let Some(auth) = authorization.as_ref() {
+            eprintln!(
+                "[debug]   authorization: {}",
+                auth.to_str().unwrap_or("<invalid>")
+            );
+        }
+        eprintln!("[debug]   body: {}", String::from_utf8_lossy(&body));
+    }
+
     // Route relative to the provider's OpenAI-compatible base url; the base
     // path prefix is added by `upstream::send`.
     let mut upstream_req = match Request::builder()
